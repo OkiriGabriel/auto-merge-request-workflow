@@ -1,104 +1,59 @@
-# 🚀 Production Deployment Workflow
+# Environment promotion workflow
 
-Automates the full 9-step production deployment process via GitHub Actions.
+GitHub Actions template that opens a pull request to promote one branch into another. Merge stays manual so reviewers remain the release gate.
 
----
+Use this repository as a [GitHub template](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template) and adjust the caller workflows to match your branch names.
 
-## Prerequisites
-
-Before using this workflow, complete these one-time setup steps:
-
-1. **Add the workflow file** to your repo at `.github/workflows/prod-deploy.yml`
-2. **Enable write permissions** → Settings → Actions → General → *Read and write permissions* + *Allow GitHub Actions to create and approve pull requests*
-3. **Protect the `main` branch** → Settings → Branches → Require PR + approvals before merging
-4. **Create a `production` environment** → Settings → Environments → Add required reviewers (this is the approval gate for Step 7)
-5. **Enable auto-merge** → Settings → General → Pull Requests → *Allow auto-merge*
-
----
-
-## ▶How to Run
-
-1. Go to the **Actions** tab in your repository
-2. Select **Production Deployment** from the left sidebar
-3. Click **Run workflow** and fill in the inputs:
-
-| Input | Required | Example | Description |
-|---|---|---|---|
-| `change_details` | ✅ | `PSO` | Appended to the branch name |
-| `version_tag` | ✅ | `vPROD-5.0` | Git tag applied after merge |
-| `ritm_ticket` | ❌ | `RITM2106103` | Added to PR title if provided |
-
-4. Click the green **Run workflow** button
-
----
-
-## 🔄 What It Does (All 9 Steps)
+## Default promotion paths
 
 ```
-main ──────────────────────────────────────────────────► main (tagged)
-         │                                          ▲
-         │  checkout                                │ merge + tag
-         ▼                                          │
-  PROD-Deploy_Jul-11-2025_PSO ◄── merge UAT ────────┘
+test  ──►  dev     Promote test to dev
+UAT   ──►  main    Promote UAT to production
 ```
 
-| Step | Action | How |
-|---|---|---|
-| 1 | Checkout `main` & pull latest | `actions/checkout@v4` |
-| 2 | Create `PROD-Deploy_<DATE>_<change_details>` branch | Auto-generated from inputs |
-| 3 | Merge UAT → PROD branch (`-X theirs`) | Prioritises UAT changes |
-| 4 | Push PROD branch to remote | `git push origin <branch>` |
-| 5 | Create Pull Request into `main` | `peter-evans/create-pull-request@v6` |
-| 6 | Confirm PR targets `main` | Enforced by workflow (hardcoded) |
-| 7 | **⏸ Pause for review & approval** | GitHub Environment approval gate |
-| 8 | Merge PR to `main` | Auto-merge after approval |
-| 9 | Tag the build on `main` | `git tag -a <version_tag>` |
+Each path is a thin workflow that calls a shared reusable job. Adding another path is a copy of one caller file.
 
-> **Step 7 is the only manual step.** Reviewers will receive a GitHub notification and must approve under **Settings → Environments → production** before the workflow continues.
+## How it works
 
----
+1. You run the workflow from the **Actions** tab and describe the change.
+2. The job compares source and target. If they are already in sync, it exits without creating a pull request.
+3. If commits exist on the source branch, it opens a pull request (or reuses one that is already open).
+4. Reviewers approve the GitHub Environment, then merge the pull request themselves.
 
-## Branch Naming Convention
+The workflow never merges or tags automatically.
 
-```
-PROD-Deploy_<MMM-DD-YYYY>_<change_details>
+## Inputs
 
-Example:  PROD-Deploy_Jul-11-2025_PSO
-```
+| Input | Required | Description |
+| --- | --- | --- |
+| `change_details` | Yes | Short description used in the pull request title |
+| `version_tag` | No | Version label recorded on the pull request |
+| `ticket` | No | Ticket or change-request ID appended to the title |
 
----
-
-## Tagging Convention
-
-After merge, the build is tagged on `main`:
-
-```bash
-git tag -a vPROD-5.0 -m "PROD-Deploy-Jul-11-2025_PSO"
-git push origin tag vPROD-5.0
-```
-
----
-
-## Troubleshooting
-
-**Merge fails at Step 3**
-UAT has unresolvable conflicts. Resolve them in UAT, push, then re-run.
-
-**Auto-merge not working**
-Enable it under Settings → General → Pull Requests → *Allow auto-merge*.
-
-**No permission to push branches**
-Set workflow permissions to *Read and write* under Settings → Actions → General.
-
-**Approval notification not received**
-Check Settings → Environments → production for pending approvals manually.
-
----
-
-## File Location
+## Repository layout
 
 ```
-.github/
-└── workflows/
-    └── prod-deploy.yml
+.github/workflows/
+  reusable-promote.yml   Shared promotion logic
+  promote-dev.yml        test → dev
+  promote-prod.yml       UAT → main
+docs/
+  SETUP.md               One-time GitHub settings
+  CUSTOMIZATION.md       Branch names and extra paths
 ```
+
+## Quick start
+
+1. Create a repository from this template.
+2. Complete the steps in [docs/SETUP.md](docs/SETUP.md).
+3. Open **Actions**, choose a promotion workflow, and run it.
+
+To change branch names or add another environment, see [docs/CUSTOMIZATION.md](docs/CUSTOMIZATION.md).
+
+## Requirements
+
+- Source and target branches already exist on the remote.
+- GitHub Environments `development` and `production` exist (or the names you configure).
+- Actions has permission to create pull requests.
+
+An optional `PAT_TOKEN` secret is only needed if pull request events must trigger other workflows. `GITHUB_TOKEN` is enough for creating the pull request itself.

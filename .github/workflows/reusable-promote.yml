@@ -1,0 +1,232 @@
+name: Reusable promotion
+
+on:
+  workflow_call:
+    inputs:
+      source_branch:
+        description: Branch to promote from
+        required: true
+        type: string
+      target_branch:
+        description: Branch to promote into
+        required: true
+        type: string
+      environment:
+        description: GitHub Environment used as an approval gate
+        required: true
+        type: string
+      change_details:
+        description: Short description of the change
+        required: true
+        type: string
+      version_tag:
+        description: Version label recorded on the pull request
+        required: false
+        type: string
+        default: ""
+      ticket:
+        description: Optional ticket or change-request ID
+        required: false
+        type: string
+        default: ""
+      labels:
+        description: Comma-separated pull request labels
+        required: false
+        type: string
+        default: deployment
+      title_prefix:
+        description: Prefix used in the pull request title
+        required: false
+        type: string
+        default: Promote
+    secrets:
+      PAT_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: promote-${{ inputs.source_branch }}-${{ inputs.target_branch }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote ${{ inputs.source_branch }} → ${{ inputs.target_branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout ${{ inputs.target_branch }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+
+      - name: Detect changes
+        id: diff
+        env:
+          SOURCE: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin "$SOURCE" "$TARGET"
+
+          if ! git rev-parse --verify "origin/${SOURCE}" >/dev/null 2>&1; then
+            echo "::error::Source branch '${SOURCE}' does not exist on origin."
+            exit 1
+          fi
+
+          if ! git rev-parse --verify "origin/${TARGET}" >/dev/null 2>&1; then
+            echo "::error::Target branch '${TARGET}' does not exist on origin."
+            exit 1
+          fi
+
+          DIFF_COUNT=$(git rev-list --count "origin/${TARGET}..origin/${SOURCE}")
+          echo "Commits on ${SOURCE} not in ${TARGET}: ${DIFF_COUNT}"
+
+          if [ "$DIFF_COUNT" -eq 0 ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "diff_count=${DIFF_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: No changes to promote
+        if: steps.diff.outputs.has_changes == 'false'
+        env:
+          SOURCE: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target_branch }}
+        run: |
+          {
+            echo "## Already in sync"
+            echo ""
+            echo "\`${SOURCE}\` and \`${TARGET}\` have no commit difference."
+            echo "No pull request was created."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or reuse pull request
+        if: steps.diff.outputs.has_changes == 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || secrets.GITHUB_TOKEN }}
+          SOURCE: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target_branch }}
+          LABELS: ${{ inputs.labels }}
+          TITLE_PREFIX: ${{ inputs.title_prefix }}
+          CHANGE_DETAILS: ${{ inputs.change_details }}
+          VERSION_TAG: ${{ inputs.version_tag }}
+          TICKET: ${{ inputs.ticket }}
+          DIFF_COUNT: ${{ steps.diff.outputs.diff_count }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          IFS=',' read -ra LABEL_LIST <<< "$LABELS"
+          for label in "${LABEL_LIST[@]}"; do
+            label="$(echo "$label" | xargs)"
+            [ -z "$label" ] && continue
+            gh label create "$label" --color "0075ca" --description "Created by promotion workflow" 2>/dev/null || true
+          done
+
+          TITLE="${TITLE_PREFIX}: ${CHANGE_DETAILS}"
+          if [ -n "$TICKET" ]; then
+            TITLE="${TITLE} (${TICKET})"
+          fi
+
+          PR_BODY="$(sed 's/^          //' <<EOF
+          ## Promotion request
+
+          | Field | Value |
+          | --- | --- |
+          | Source | \`${SOURCE}\` |
+          | Target | \`${TARGET}\` |
+          | Change | ${CHANGE_DETAILS} |
+          | Version | ${VERSION_TAG:-N/A} |
+          | Ticket | ${TICKET:-N/A} |
+          | Commits | ${DIFF_COUNT} |
+          | Requested by | @${ACTOR} |
+
+          ## Review checklist
+
+          - [ ] Changes reviewed
+          - [ ] Merge conflicts resolved
+          - [ ] Ready to merge
+
+          This pull request is **not** auto-merged. Merge it manually after review.
+          EOF
+          )"
+
+          EXISTING_JSON=$(gh pr list \
+            --repo "$REPO" \
+            --base "$TARGET" \
+            --head "$SOURCE" \
+            --state open \
+            --json url,number \
+            --jq '.[0] // empty')
+
+          if [ -n "$EXISTING_JSON" ]; then
+            PR_URL=$(echo "$EXISTING_JSON" | jq -r '.url')
+            PR_NUMBER=$(echo "$EXISTING_JSON" | jq -r '.number')
+            echo "Reusing open pull request #${PR_NUMBER}"
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            set +e
+            PR_URL=$(gh pr create \
+              --repo "$REPO" \
+              --base "$TARGET" \
+              --head "$SOURCE" \
+              --title "$TITLE" \
+              --body "$PR_BODY" \
+              --label "$LABELS" 2>&1)
+            PR_EXIT=$?
+            set -e
+
+            if [ $PR_EXIT -ne 0 ]; then
+              echo "::error::Failed to create pull request: ${PR_URL}"
+              exit 1
+            fi
+
+            PR_NUMBER="${PR_URL##*/}"
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "url=${PR_URL}" >> "$GITHUB_OUTPUT"
+          echo "number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Promotion summary
+        if: steps.diff.outputs.has_changes == 'true'
+        env:
+          SOURCE: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target_branch }}
+          CHANGE_DETAILS: ${{ inputs.change_details }}
+          VERSION_TAG: ${{ inputs.version_tag }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_CREATED: ${{ steps.pr.outputs.created }}
+          DIFF_COUNT: ${{ steps.diff.outputs.diff_count }}
+        run: |
+          ACTION="Reused existing"
+          if [ "$PR_CREATED" = "true" ]; then
+            ACTION="Created"
+          fi
+
+          {
+            echo "## Promotion ready for review"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Action | ${ACTION} PR #${PR_NUMBER} |"
+            echo "| Source | \`${SOURCE}\` |"
+            echo "| Target | \`${TARGET}\` |"
+            echo "| Change | ${CHANGE_DETAILS} |"
+            echo "| Version | ${VERSION_TAG:-N/A} |"
+            echo "| Commits | ${DIFF_COUNT} |"
+            echo ""
+            echo "Review and merge manually: ${PR_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"

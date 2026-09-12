@@ -1,0 +1,36 @@
+name: Promote UAT to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      change_details:
+        description: Short description of the change
+        required: true
+        type: string
+      version_tag:
+        description: Version label (for example v1.0.0)
+        required: false
+        type: string
+      ticket:
+        description: Optional ticket or change-request ID
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  promote:
+    uses: ./.github/workflows/reusable-promote.yml
+    with:
+      source_branch: UAT
+      target_branch: main
+      environment: production
+      change_details: ${{ inputs.change_details }}
+      version_tag: ${{ inputs.version_tag }}
+      ticket: ${{ inputs.ticket }}
+      labels: deployment,production
+      title_prefix: Promote to production
+    secrets: inherit

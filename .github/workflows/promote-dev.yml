@@ -1,0 +1,36 @@
+name: Promote test to dev
+
+on:
+  workflow_dispatch:
+    inputs:
+      change_details:
+        description: Short description of the change
+        required: true
+        type: string
+      version_tag:
+        description: Version label (for example vDEV-1.0.0)
+        required: false
+        type: string
+      ticket:
+        description: Optional ticket or change-request ID
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+jobs:
+  promote:
+    uses: ./.github/workflows/reusable-promote.yml
+    with:
+      source_branch: test
+      target_branch: dev
+      environment: development
+      change_details: ${{ inputs.change_details }}
+      version_tag: ${{ inputs.version_tag }}
+      ticket: ${{ inputs.ticket }}
+      labels: deployment,development
+      title_prefix: Promote to dev
+    secrets: inherit
